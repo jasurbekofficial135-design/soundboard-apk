@@ -1,0 +1,21 @@
+{
+  "name": "soundbox",
+  "version": "1.0.0",
+  "description": "SoundBox — neon offline soundboard & voice prank studio (Capacitor Android)",
+  "main": "index.js",
+  "scripts": {
+    "sync": "cap sync android",
+    "open": "cap open android",
+    "add-android": "cap add android"
+  },
+  "keywords": [],
+  "type": "commonjs",
+  "dependencies": {
+    "@capacitor/android": "^7.6.11",
+    "@capacitor/core": "^7.6.11",
+    "@capacitor/haptics": "^7.0.5"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.6.11"
+  }
+}
