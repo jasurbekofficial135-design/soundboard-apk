@@ -17,6 +17,15 @@ async function buzz(kind = "light") {
 /* ---------- Audio engine ---------- */
 let ctx = null, master = null, noiseBuf = null;
 const active = new Set();
+const loops = new Map(); // padId -> {def, btn, timer}
+let speakToken = 0;      // bump to cancel looping speech
+const nativeTTS = () => window.Capacitor?.Plugins?.SoundBoxTTS || null;
+const webSpeaking = () => { try { return !!window.speechSynthesis?.speaking; } catch(e){ return false; } };
+function stopSpeech() {
+  speakToken++;
+  try { nativeTTS()?.stop(); } catch(e) {}
+  try { window.speechSynthesis?.cancel(); } catch(e) {}
+}
 let volume = +(localStorage.getItem("sb-volume") ?? 85);
 
 function ensureCtx() {
@@ -81,17 +90,18 @@ function stopEntry(entry) {
   try { entry.bus.disconnect(); } catch (e) {}
   active.delete(entry);
   document.querySelectorAll(".pad.playing").forEach(p => { if (!active.size) p.classList.remove("playing"); });
-  if (!active.size && !speechSynthesis.speaking) { liveBadge.classList.remove("playing"); liveText.textContent = "READY"; }
+  if (!active.size && !webSpeaking()) { liveBadge.classList.remove("playing"); liveText.textContent = "READY"; }
 }
 function stopAllSounds(say = true) {
+  for (const [id, lp] of [...loops]) { clearTimeout(lp.timer); loops.delete(id); if (lp.btn) lp.btn.classList.remove("playing"); }
   [...active].forEach(stopEntry);
   document.querySelectorAll(".pad.playing").forEach(p => p.classList.remove("playing"));
-  try { speechSynthesis.cancel(); } catch (e) {}
+  stopSpeech();
   liveBadge.classList.remove("playing"); liveText.textContent = "READY";
   if (say) { statusEl.textContent = "All sounds stopped. 🛑"; }
 }
 
-/* ---------- The 14 synthesized sounds ---------- */
+/* ---------- The 15 synthesized sounds ---------- */
 const N = { C4: 261.63, D4: 293.66, E4: 329.63, G4: 392, A4: 440, Bb4: 466.16, C5: 523.25, D5: 587.33, E5: 659.25, G5: 783.99, C6: 1046.5 };
 const SOUNDS = [
   { id: "airhorn", name: "Airhorn", emoji: "📣", sub: "BWAAAH", c1: "#ff2e63", c2: "#ffb020", dur: 1150,
@@ -140,6 +150,14 @@ const SOUNDS = [
     play(s) { const o = s.tone({ type: "sine", f0: 550, f1: 1850, dur: .6, vol: .3, attack: .02 }); s.tone({ type: "sine", f0: 1850, f1: 420, delay: .62, dur: .5, vol: .3, attack: .02 });
       const lfo = ctx.createOscillator(), lg = ctx.createGain(); lfo.frequency.value = 28; lg.gain.value = 18;
       lfo.connect(lg); lg.connect(o.osc.frequency); lfo.start(o.t); lfo.stop(o.t + .65); s.entry.sources.push(lfo); } },
+  { id: "fart", name: "Fart", emoji: "💨", sub: "PFFT!!!", c1: "#7bff62", c2: "#ffb020", dur: 1150,
+    play(s) { const c = s.distort(50);
+      for (let i = 0; i < 7; i++) { const d = i * .1, v = .3 + Math.sin(i * 1.4) * .12;
+        s.tone({ type: "sawtooth", f0: 110 - i * 8, f1: 48, delay: d, dur: .11, vol: v, attack: .012, curve: c });
+        s.noise({ delay: d, dur: .1, vol: v * .55, type: "lowpass", f0: 650, attack: .008 }); }
+      s.tone({ type: "sawtooth", f0: 72, f1: 30, delay: .72, dur: .32, vol: .34, attack: .015, curve: c });
+      s.tone({ type: "sine", f0: 58, f1: 28, delay: .72, dur: .34, vol: .4 });
+      s.noise({ delay: .72, dur: .3, vol: .2, type: "lowpass", f0: 420, attack: .01 }); } },
   { id: "levelup", name: "Level Up!", emoji: "⭐", sub: "POWER UP", c1: "#ffd60a", c2: "#ff2ea6", dur: 1100,
     play(s) { [N.C4, N.E4, N.G4, N.C5, N.E5, N.G5, N.C6].forEach((f, i) => { s.tone({ type: "square", f0: f, delay: i * .09, dur: .28, vol: .16 }); s.tone({ type: "sine", f0: f * 2, delay: i * .09, dur: .28, vol: .09 }); });
       s.noise({ delay: .65, dur: .4, vol: .18, type: "highpass", f0: 7000 }); } },
@@ -151,20 +169,31 @@ $("#padCount").textContent = SOUNDS.length + " pads";
 const comboEl = $("#combo");
 comboEl.checked = localStorage.getItem("sb-combo") !== "0";
 
-function playSound(def, btn) {
+const loopEl = $("#loop");
+loopEl.checked = localStorage.getItem("sb-loop") === "1";
+function stopLoop(id) {
+  const lp = loops.get(id);
+  if (lp) { clearTimeout(lp.timer); loops.delete(id); if (lp.btn) lp.btn.classList.remove("playing"); }
+}
+function playSound(def, btn, isReplay = false) {
   try {
     ensureCtx();
-    if (!comboEl.checked) stopAllSounds(false);
+    if (!comboEl.checked && !isReplay) stopAllSounds(false);
     const s = makeSynth();
     active.add(s.entry);
     def.play(s);
-    document.querySelectorAll(".pad.playing").forEach(p => { if (!comboEl.checked || !active.has(s.entry)) {} });
     if (btn) btn.classList.add("playing");
     liveBadge.classList.add("playing"); liveText.textContent = "PLAYING";
-    statusEl.textContent = `${def.emoji} ${def.name} — ${comboEl.checked ? "layered (Combo)" : "solo mode"}`;
+    const looping = loopEl.checked && loops.has(def.id);
+    statusEl.textContent = `${def.emoji} ${def.name} — ${looping ? "🔁 looping… tap pad again to stop" : comboEl.checked ? "layered (Combo)" : "solo mode"}`;
     const timer = setTimeout(() => {
-      if (btn) btn.classList.remove("playing");
       stopEntry(s.entry);
+      if (loopEl.checked && loops.has(def.id)) {
+        const lp = loops.get(def.id);
+        lp.timer = setTimeout(() => { if (loops.has(def.id)) playSound(def, btn, true); }, 130);
+      } else if (btn && !loops.has(def.id)) {
+        btn.classList.remove("playing");
+      }
     }, def.dur);
     s.entry.timers.push(timer);
   } catch (e) {
@@ -177,7 +206,12 @@ SOUNDS.forEach(def => {
   b.style.setProperty("--c1", def.c1); b.style.setProperty("--c2", def.c2);
   b.setAttribute("aria-label", "Play " + def.name);
   b.innerHTML = `<span class="ico">${def.emoji}</span><b>${def.name}</b><small>${def.sub}</small>`;
-  b.addEventListener("click", () => { buzz("light"); playSound(def, b); });
+  b.addEventListener("click", () => {
+    buzz("light");
+    if (loops.has(def.id)) { stopLoop(def.id); statusEl.textContent = `${def.emoji} ${def.name} loop stopped.`; return; }
+    if (loopEl.checked) loops.set(def.id, { def, btn: b, timer: null });
+    playSound(def, b);
+  });
   grid.appendChild(b);
 });
 
@@ -200,6 +234,12 @@ comboEl.addEventListener("change", () => {
   buzz("medium");
 });
 $("#comboHint").textContent = comboEl.checked ? "Sounds layer & overlap" : "One sound at a time";
+loopEl.addEventListener("change", () => {
+  localStorage.setItem("sb-loop", loopEl.checked ? "1" : "0");
+  if (!loopEl.checked) { for (const id of [...loops.keys()]) stopLoop(id); }
+  statusEl.textContent = loopEl.checked ? "Loop Mode ON 🔁 — tap a pad, it repeats. Tap again to stop it." : "Loop Mode OFF.";
+  buzz("medium");
+});
 $("#stopAll").addEventListener("click", () => { buzz("heavy"); stopAllSounds(true); });
 
 /* ---------- Voice Box (TTS) ---------- */
@@ -209,6 +249,7 @@ const PRESETS = [
   { id: "chipmunk", label: "🐿️ Chipmunk", sub: "pitch 2.0 · rate 1.3", pitch: 2, rate: 1.3 },
   { id: "giant", label: "🦖 Slow-Mo Giant", sub: "pitch 0.5 · rate 0.55", pitch: 0.5, rate: 0.55 },
   { id: "announcer", label: "📢 Fast Announcer", sub: "pitch 1.1 · rate 1.6", pitch: 1.1, rate: 1.6 },
+  { id: "alien", label: "👽 Alien", sub: "pitch 1.7 · rate 0.9", pitch: 1.7, rate: 0.9 },
 ];
 let selectedPreset = PRESETS.find(p => p.id === localStorage.getItem("sb-preset")) || PRESETS[0];
 const presetsEl = $("#presets");
@@ -219,7 +260,7 @@ function renderPresets() {
     b.type = "button"; b.className = "preset" + (p.id === selectedPreset.id ? " sel" : "");
     b.innerHTML = `${p.label}<small>${p.sub}</small>`;
     b.setAttribute("aria-pressed", p.id === selectedPreset.id);
-    b.addEventListener("click", () => { selectedPreset = p; localStorage.setItem("sb-preset", p.id); renderPresets(); buzz("light"); });
+    b.addEventListener("click", () => { selectedPreset = p; localStorage.setItem("sb-preset", p.id); renderPresets(); buzz("light"); if (ttsText.value.trim()) speakText(); });
     presetsEl.appendChild(b);
   });
 }
@@ -240,30 +281,81 @@ function updateCount() { charCount.textContent = `${ttsText.value.length} / 300`
 ttsText.addEventListener("input", updateCount); updateCount();
 
 let voices = [];
-function loadVoices() {
-  voices = speechSynthesis.getVoices();
-  const has = "speechSynthesis" in window;
-  $("#voiceSupport").textContent = has ? (voices.length ? voices.length + " voices found" : "Speech ready") : "⚠️ Speech not supported here";
-  $("#speakBtn").disabled = !has;
+function refreshVoiceSupport() {
+  const hasNative = !!nativeTTS();
+  const hasWeb = "speechSynthesis" in window;
+  if (hasNative) { $("#voiceSupport").textContent = "🤖 Native Android voice ready"; }
+  else if (hasWeb) {
+    voices = window.speechSynthesis.getVoices();
+    $("#voiceSupport").textContent = voices.length ? voices.length + " web voices found" : "Web speech ready";
+  } else {
+    $("#voiceSupport").textContent = "⚠️ No speech engine on this device";
+  }
+  $("#speakBtn").disabled = !(hasNative || hasWeb);
 }
-if ("speechSynthesis" in window) { loadVoices(); speechSynthesis.addEventListener?.("voiceschanged", loadVoices); }
+if ("speechSynthesis" in window) {
+  refreshVoiceSupport();
+  speechSynthesis.addEventListener?.("voiceschanged", refreshVoiceSupport);
+} else { refreshVoiceSupport(); }
 
-$("#speakBtn").addEventListener("click", () => {
+const loopVoiceEl = $("#loopVoice");
+loopVoiceEl.checked = localStorage.getItem("sb-loop-voice") === "1";
+loopVoiceEl.addEventListener("change", () => {
+  localStorage.setItem("sb-loop-voice", loopVoiceEl.checked ? "1" : "0");
+  statusEl.textContent = loopVoiceEl.checked ? "Voice loop ON 🔁 — your message will repeat." : "Voice loop OFF.";
   buzz("medium");
+});
+
+function speakOnceWeb(text) {
+  return new Promise((resolve, reject) => {
+    if (!("speechSynthesis" in window)) return reject(new Error("Web Speech not available here — native Android voice is used in the app."));
+    voices = window.speechSynthesis.getVoices();
+    const u = new SpeechSynthesisUtterance(text);
+    const enUS = voices.find(v => /^en[-_]/i.test(v.lang) && /us/i.test(v.lang));
+    const en = enUS || voices.find(v => /^en/i.test(v.lang)) || voices.find(v => v.default) || voices[0];
+    if (en) { u.voice = en; u.lang = en.lang; } else { u.lang = "en-US"; }
+    u.pitch = selectedPreset.pitch; u.rate = selectedPreset.rate;
+    u.volume = Math.max(.1, volume / 100);
+    let settled = false;
+    const done = err => { if (!settled) { settled = true; err ? reject(err) : resolve(); } };
+    u.onend = () => done();
+    u.onerror = e => done(new Error("Speech error: " + (e.error || "unknown")));
+    // Some Android browsers never fire onend/onerror — unstick after a generous estimate.
+    setTimeout(() => done(), Math.min(30000, 2500 + text.length * 140));
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(u);
+    // Chrome/Android sometimes needs a resume nudge right after speak().
+    if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+  });
+}
+
+async function speakText() {
   const text = ttsText.value.trim();
   if (!text) { statusEl.textContent = "Type a message first ✍️"; ttsText.focus(); return; }
-  if (!("speechSynthesis" in window)) { statusEl.textContent = "⚠️ Text-to-speech not supported on this device/browser."; return; }
-  ensureCtx();
-  speechSynthesis.cancel();
-  const u = new SpeechSynthesisUtterance(text);
-  const en = voices.find(v => /^en[-_]/i.test(v.lang)) || voices.find(v => /^en/i.test(v.lang)) || voices[0];
-  if (en) { u.voice = en; u.lang = en.lang; }
-  u.pitch = selectedPreset.pitch; u.rate = selectedPreset.rate; u.volume = Math.max(.1, volume / 100);
-  u.onstart = () => { liveBadge.classList.add("playing"); liveText.textContent = "SPEAKING"; statusEl.textContent = `🎤 Speaking as ${selectedPreset.label}…`; };
-  u.onend = u.onerror = () => { if (!active.size) { liveBadge.classList.remove("playing"); liveText.textContent = "READY"; } statusEl.textContent = "Voice stopped. Tap Speak to replay ▶"; };
-  speechSynthesis.speak(u);
-});
-$("#stopSpeak").addEventListener("click", () => { buzz("heavy"); try { speechSynthesis.cancel(); } catch (e) {} statusEl.textContent = "Voice stopped. ■"; });
+  const token = ++speakToken;
+  try { ensureCtx(); } catch (e) {}
+  liveBadge.classList.add("playing"); liveText.textContent = "SPEAKING";
+  statusEl.textContent = `🎤 Speaking as ${selectedPreset.label}…`;
+  try {
+    do {
+      const T = nativeTTS();
+      if (T?.speak) {
+        await T.speak({ text, pitch: selectedPreset.pitch, rate: selectedPreset.rate, volume: Math.max(.1, volume / 100) });
+      } else {
+        await speakOnceWeb(text);
+      }
+    } while (loopVoiceEl.checked && token === speakToken);
+    if (token !== speakToken) return; // stopped while speaking
+    statusEl.textContent = "Voice finished. Tap ▶ Speak (or a preset) to hear it again.";
+  } catch (e) {
+    statusEl.textContent = "⚠️ Voice failed: " + e.message + " — try ▶ Speak again.";
+  } finally {
+    if (token === speakToken && !active.size) { liveBadge.classList.remove("playing"); liveText.textContent = "READY"; }
+  }
+}
+
+$("#speakBtn").addEventListener("click", () => { buzz("medium"); speakText(); });
+$("#stopSpeak").addEventListener("click", () => { buzz("heavy"); stopSpeech(); statusEl.textContent = "Voice stopped. ■"; if (!active.size) { liveBadge.classList.remove("playing"); liveText.textContent = "READY"; } });
 
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") { buzz("heavy"); stopAllSounds(true); }
