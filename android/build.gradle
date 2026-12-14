@@ -30,8 +30,14 @@ task clean(type: Delete) {
 
 // Force Java 17 compilation for every module (incl. :capacitor-android, whose
 // template defaults to 21) so the project builds on a JDK 17 runner.
-allprojects {
-    afterEvaluate {
+// projectsEvaluated + lazy task configuration runs after AGP has created and
+// snapshot its JavaCompile tasks, so this reliably overrides them.
+gradle.projectsEvaluated {
+    allprojects {
+        tasks.withType(JavaCompile).configureEach {
+            sourceCompatibility = JavaVersion.VERSION_17
+            targetCompatibility = JavaVersion.VERSION_17
+        }
         if (hasProperty('android')) {
             android {
                 compileOptions {
